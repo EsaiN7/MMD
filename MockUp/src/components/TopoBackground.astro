@@ -1,0 +1,263 @@
+---
+// TopoBackground.astro
+// Topographic contour pattern — Appalachian ridge-and-valley style.
+// Anisotropic noise sampling: elongated along one axis for realistic ridge lines.
+---
+
+<div class="topo-fixed-bg" aria-hidden="true"></div>
+
+<style>
+  .topo-fixed-bg {
+    position: fixed;
+    inset: -200px;
+    z-index: 0;
+    background-size: 1400px 1400px;
+    background-repeat: repeat;
+    pointer-events: none;
+    opacity: 0.18;
+    animation: topoDrift 140s linear infinite;
+  }
+
+  @keyframes topoDrift {
+    0%   { background-position: 0 0; }
+    100% { background-position: 1400px 900px; }
+  }
+</style>
+
+<script>
+  (function generateTopoPattern() {
+    const size = 1400;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+
+    // --- Perlin Noise ---
+    const perm = new Uint8Array(512);
+    const grad3: [number, number, number][] = [
+      [1,1,0],[-1,1,0],[1,-1,0],[-1,-1,0],
+      [1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1],
+      [0,1,1],[0,-1,1],[0,1,-1],[0,-1,-1]
+    ];
+
+    const p = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) p[i] = i;
+    let seed = 13;
+    for (let i = 255; i > 0; i--) {
+      seed = (seed * 16807 + 0) % 2147483647;
+      const j = seed % (i + 1);
+      [p[i], p[j]] = [p[j], p[i]];
+    }
+    for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+
+    function dot(g: number[], x: number, y: number) { return g[0] * x + g[1] * y; }
+    function fade(t: number) { return t * t * t * (t * (t * 6 - 15) + 10); }
+    function lerp(a: number, b: number, t: number) { return a + t * (b - a); }
+
+    function perlin(x: number, y: number) {
+      const X = Math.floor(x) & 255;
+      const Y = Math.floor(y) & 255;
+      const xf = x - Math.floor(x);
+      const yf = y - Math.floor(y);
+      const u = fade(xf);
+      const v = fade(yf);
+      const aa = perm[perm[X] + Y] % 12;
+      const ab = perm[perm[X] + Y + 1] % 12;
+      const ba = perm[perm[X + 1] + Y] % 12;
+      const bb = perm[perm[X + 1] + Y + 1] % 12;
+      return lerp(
+        lerp(dot(grad3[aa], xf, yf), dot(grad3[ba], xf - 1, yf), u),
+        lerp(dot(grad3[ab], xf, yf - 1), dot(grad3[bb], xf - 1, yf - 1), u),
+        v
+      );
+    }
+
+    function fbm(x: number, y: number, octaves: number) {
+      let value = 0, amplitude = 1, frequency = 1, maxVal = 0;
+      for (let i = 0; i < octaves; i++) {
+        value += perlin(x * frequency, y * frequency) * amplitude;
+        maxVal += amplitude;
+        amplitude *= 0.5;
+        frequency *= 2;
+      }
+      return value / maxVal;
+    }
+
+    // --- Seamless tile: toroidal wrapping ---
+    // Key: stretch sampling along one axis to create elongated ridges
+    const resolution = 350;
+    const elev = new Float32Array(resolution * resolution);
+    let minE = Infinity, maxE = -Infinity;
+
+    for (let y = 0; y < resolution; y++) {
+      for (let x = 0; x < resolution; x++) {
+        const wx = x / resolution;
+        const wy = y / resolution;
+        const nx = wx * Math.PI * 2;
+        const ny = wy * Math.PI * 2;
+        const tx = Math.cos(nx), ty = Math.sin(nx);
+        const tz = Math.cos(ny), tw = Math.sin(ny);
+
+        // Anisotropic: sample x much slower than y → elongated ridges
+        const sampleX = tx * 2.0 + tz * 5.5;
+        const sampleY = ty * 2.0 + tw * 5.5;
+
+        // Low frequency, few octaves = wide smooth ridges
+        let e = fbm(sampleX * 0.7 + 3.7, sampleY * 0.35 + 1.2, 3) * 0.6
+              + fbm(sampleX * 0.25 + 10, sampleY * 0.15 + 10, 2) * 0.4;
+        e = Math.abs(e);
+
+        elev[y * resolution + x] = e;
+        if (e < minE) minE = e;
+        if (e > maxE) maxE = e;
+      }
+    }
+
+    const range = maxE - minE || 1;
+    for (let i = 0; i < elev.length; i++) {
+      elev[i] = (elev[i] - minE) / range;
+    }
+
+    function getElev(x: number, y: number) {
+      const wx = ((x % resolution) + resolution) % resolution;
+      const wy = ((y % resolution) + resolution) % resolution;
+      return elev[wy * resolution + wx];
+    }
+
+    // --- Marching Squares with spatial hash chaining ---
+    const numContours = 14;
+    const scaleF = size / resolution;
+    const PRECISION = 4;
+
+    function hashKey(x: number, y: number): string {
+      return (Math.round(x * 10**PRECISION) / 10**PRECISION).toFixed(PRECISION)
+        + ',' + (Math.round(y * 10**PRECISION) / 10**PRECISION).toFixed(PRECISION);
+    }
+
+    for (let ci = 0; ci < numContours; ci++) {
+      const level = (ci + 1) / numContours;
+      const isIndex = (ci + 1) % 4 === 0;
+      const alpha = isIndex ? 0.75 : (0.12 + (ci / numContours) * 0.35);
+
+      ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
+      ctx.lineWidth = isIndex ? 1.4 : 0.5;
+
+      const endpointMap = new Map<string, number[]>();
+      const segA: [number, number][] = [];
+      const segB: [number, number][] = [];
+
+      function interp(v1: number, v2: number, x1: number, y1: number, x2: number, y2: number): [number, number] {
+        const t = (level - v1) / (v2 - v1);
+        return [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
+      }
+
+      for (let y = 0; y < resolution; y++) {
+        for (let x = 0; x < resolution; x++) {
+          const tl = getElev(x, y);
+          const tr = getElev(x + 1, y);
+          const br = getElev(x + 1, y + 1);
+          const bl = getElev(x, y + 1);
+
+          let code = 0;
+          if (tl >= level) code |= 8;
+          if (tr >= level) code |= 4;
+          if (br >= level) code |= 2;
+          if (bl >= level) code |= 1;
+
+          if (code === 0 || code === 15) continue;
+
+          const top    = interp(tl, tr, x, y, x + 1, y);
+          const right  = interp(tr, br, x + 1, y, x + 1, y + 1);
+          const bottom = interp(bl, br, x, y + 1, x + 1, y + 1);
+          const left   = interp(tl, bl, x, y, x, y + 1);
+
+          function addSeg(a: [number, number], b: [number, number]) {
+            const idx = segA.length;
+            segA.push(a);
+            segB.push(b);
+            const ka = hashKey(a[0], a[1]);
+            const kb = hashKey(b[0], b[1]);
+            if (!endpointMap.has(ka)) endpointMap.set(ka, []);
+            endpointMap.get(ka)!.push(idx);
+            if (!endpointMap.has(kb)) endpointMap.set(kb, []);
+            endpointMap.get(kb)!.push(idx);
+          }
+
+          switch (code) {
+            case 1: case 14: addSeg(left, bottom); break;
+            case 2: case 13: addSeg(bottom, right); break;
+            case 3: case 12: addSeg(left, right); break;
+            case 4: case 11: addSeg(top, right); break;
+            case 5: addSeg(left, top); addSeg(bottom, right); break;
+            case 6: case 9: addSeg(top, bottom); break;
+            case 7: case 8: addSeg(left, top); break;
+            case 10: addSeg(top, right); addSeg(left, bottom); break;
+          }
+        }
+      }
+
+      const used = new Uint8Array(segA.length);
+      const chains: [number, number][][] = [];
+
+      for (let i = 0; i < segA.length; i++) {
+        if (used[i]) continue;
+        used[i] = 1;
+        const chain: [number, number][] = [segA[i], segB[i]];
+
+        let searching = true;
+        while (searching) {
+          searching = false;
+          const tail = chain[chain.length - 1];
+          const key = hashKey(tail[0], tail[1]);
+          const candidates = endpointMap.get(key);
+          if (candidates) {
+            for (const j of candidates) {
+              if (used[j]) continue;
+              used[j] = 1;
+              const aMatch = Math.abs(segA[j][0] - tail[0]) < 0.001 && Math.abs(segA[j][1] - tail[1]) < 0.001;
+              chain.push(aMatch ? segB[j] : segA[j]);
+              searching = true;
+              break;
+            }
+          }
+        }
+
+        searching = true;
+        while (searching) {
+          searching = false;
+          const head = chain[0];
+          const key = hashKey(head[0], head[1]);
+          const candidates = endpointMap.get(key);
+          if (candidates) {
+            for (const j of candidates) {
+              if (used[j]) continue;
+              used[j] = 1;
+              const bMatch = Math.abs(segB[j][0] - head[0]) < 0.001 && Math.abs(segB[j][1] - head[1]) < 0.001;
+              chain.unshift(bMatch ? segA[j] : segB[j]);
+              searching = true;
+              break;
+            }
+          }
+        }
+
+        chains.push(chain);
+      }
+
+      for (const chain of chains) {
+        if (chain.length < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(chain[0][0] * scaleF, chain[0][1] * scaleF);
+        for (let i = 1; i < chain.length; i++) {
+          ctx.lineTo(chain[i][0] * scaleF, chain[i][1] * scaleF);
+        }
+        ctx.stroke();
+      }
+    }
+
+    const dataUrl = canvas.toDataURL('image/png');
+    const bg = document.querySelector('.topo-fixed-bg') as HTMLElement;
+    if (bg) {
+      bg.style.backgroundImage = `url(${dataUrl})`;
+    }
+  })();
+</script>
